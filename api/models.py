@@ -2,15 +2,30 @@
 Modèles de l'API Bibliothèque
 - Auteur, Tag, Livre, Emprunt, ProfilLecteur
 """
+from django.core.exceptions import ValidationError
 from django.db import models
 from django.contrib.auth.models import User
-from django.core.validators import MinValueValidator, MaxValueValidator
+from django.core.validators import MinValueValidator
+from django.utils import timezone
+
+
+def valider_annee_non_future(valeur):
+    if valeur > timezone.localdate().year:
+        raise ValidationError("L'année de publication ne peut pas être dans le futur.")
 
 
 class Auteur(models.Model):
     nom = models.CharField(max_length=200, verbose_name='Nom complet')
     biographie = models.TextField(blank=True, null=True, verbose_name='Biographie')
     nationalite = models.CharField(max_length=100, blank=True, default='', verbose_name='Nationalité')
+    cree_par = models.ForeignKey(
+        User,
+        on_delete=models.SET_NULL,
+        null=True,
+        blank=True,
+        related_name='auteurs_crees',
+        verbose_name='Créé par'
+    )
     date_creation = models.DateTimeField(auto_now_add=True, verbose_name='Date de création')
 
     def __str__(self):
@@ -51,7 +66,7 @@ class Livre(models.Model):
     isbn = models.CharField(max_length=17, unique=True, verbose_name='ISBN')
     annee_publication = models.IntegerField(
         verbose_name='Année de publication',
-        validators=[MinValueValidator(1000), MaxValueValidator(2025)]
+        validators=[MinValueValidator(1000), valider_annee_non_future]
     )
     categorie = models.CharField(max_length=20, choices=CATEGORIES, default='roman', verbose_name='Catégorie')
     auteur = models.ForeignKey(

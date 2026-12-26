@@ -1,16 +1,24 @@
 """
 Vues et ViewSets de l'API Bibliothèque
 """
-from rest_framework import viewsets, status, generics
+from rest_framework import mixins, viewsets, status, generics
 from rest_framework.decorators import action
 from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated, AllowAny, IsAdminUser
+from rest_framework.permissions import IsAuthenticated, AllowAny
+from rest_framework.exceptions import ValidationError
+from rest_framework.throttling import ScopedRateThrottle
 from rest_framework.views import APIView
 from django_filters.rest_framework import DjangoFilterBackend
 from rest_framework.filters import SearchFilter, OrderingFilter
 from django.contrib.auth.models import User
+from django.db.models import Count
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
+from rest_framework_simplejwt.views import TokenObtainPairView
 import datetime
+
+from drf_spectacular.types import OpenApiTypes
+from drf_spectacular.utils import extend_schema
 
 from .models import Auteur, Tag, Livre, Emprunt, ProfilLecteur
 from .serializers import (
@@ -24,6 +32,9 @@ from .serializers import (
 from .permissions import EstProprietaireOuReadOnly, EstAdminOuReadOnly
 from .filters import LivreFilter, EmpruntFilter
 from .pagination import StandardPagination
+from .services import EmpruntIntrouvable, LivreIndisponible, emprunter_livre, rendre_livre
+
+DUREE_EMPRUNT_JOURS = 14
 
 
 # ─── AUTEUR ──────────────────────────────────────────────────────────────────
@@ -46,6 +57,9 @@ class AuteurViewSet(viewsets.ModelViewSet):
             return AuteurListSerializer
         return AuteurSerializer
 
+    def perform_create(self, serializer):
+        serializer.save(cree_par=self.request.user)
+
     @action(detail=True, methods=['get'], url_path='livres')
     def livres(self, request, pk=None):
         """GET /api/auteurs/{id}/livres/ — livres d'un auteur"""
@@ -61,7 +75,9 @@ class AuteurViewSet(viewsets.ModelViewSet):
     @action(detail=False, methods=['get'], url_path='stats')
     def stats(self, request):
         """GET /api/auteurs/stats/ — statistiques globales"""
-        from django.db.models import Count, Avg
+        par_categorie = dict(
+            Livre.objects.order_by().values_list('categorie').annotate(total=Count('id'))
+        )
         data = {
             'total_auteurs': Auteur.objects.count(),
             'total_livres': Livre.objects.count(),
@@ -74,7 +90,7 @@ class AuteurViewSet(viewsets.ModelViewSet):
                 .exclude(nationalite='').distinct()
             ),
             'categories': [
-                {'code': c[0], 'label': c[1], 'count': Livre.objects.filter(categorie=c[0]).count()}
+                {'code': c[0], 'label': c[1], 'count': par_categorie.get(c[0], 0)}
                 for c in Livre.CATEGORIES
             ],
         }
@@ -140,34 +156,23 @@ class LivreViewSet(viewsets.ModelViewSet):
         """POST /api/livres/{id}/emprunter/ — emprunter un livre"""
         livre = self.get_object()
 
-        if not livre.disponible:
+        date_retour = request.data.get('date_retour_prevue') or (
+            timezone.localdate() + datetime.timedelta(days=DUREE_EMPRUNT_JOURS)
+        )
+        serializer = EmpruntSerializer(
+            data={'livre': livre.pk, 'date_retour_prevue': date_retour}
+        )
+        serializer.is_valid(raise_exception=True)
+
+        try:
+            emprunt = emprunter_livre(
+                request.user, livre, serializer.validated_data['date_retour_prevue']
+            )
+        except LivreIndisponible:
             return Response(
                 {'erreur': f'Le livre "{livre.titre}" n\'est pas disponible.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-
-        # Vérifier que l'utilisateur n'a pas déjà un emprunt actif sur ce livre
-        emprunt_existant = Emprunt.objects.filter(
-            utilisateur=request.user, livre=livre, rendu=False
-        ).first()
-        if emprunt_existant:
-            return Response(
-                {'erreur': 'Vous avez déjà emprunté ce livre.'},
-                status=status.HTTP_400_BAD_REQUEST
-            )
-
-        date_retour = request.data.get('date_retour_prevue')
-        if not date_retour:
-            # Par défaut : 14 jours
-            date_retour = datetime.date.today() + datetime.timedelta(days=14)
-
-        emprunt = Emprunt.objects.create(
-            utilisateur=request.user,
-            livre=livre,
-            date_retour_prevue=date_retour
-        )
-        livre.disponible = False
-        livre.save()
 
         serializer = EmpruntSerializer(emprunt)
         return Response(
@@ -179,31 +184,30 @@ class LivreViewSet(viewsets.ModelViewSet):
     def rendre(self, request, pk=None):
         """POST /api/livres/{id}/rendre/ — rendre un livre"""
         livre = self.get_object()
-        emprunt = Emprunt.objects.filter(
-            utilisateur=request.user, livre=livre, rendu=False
-        ).first()
-
-        if not emprunt:
+        try:
+            rendre_livre(request.user, livre)
+        except EmpruntIntrouvable:
             return Response(
                 {'erreur': 'Vous n\'avez pas emprunté ce livre ou il est déjà rendu.'},
                 status=status.HTTP_400_BAD_REQUEST
             )
-
-        emprunt.rendu = True
-        emprunt.date_retour_effective = datetime.date.today()
-        emprunt.save()
-        livre.disponible = True
-        livre.save()
 
         return Response({'message': f'"{livre.titre}" rendu avec succès. Merci !'})
 
 
 # ─── EMPRUNT ─────────────────────────────────────────────────────────────────
 
-class EmpruntViewSet(viewsets.ModelViewSet):
+class EmpruntViewSet(
+    mixins.CreateModelMixin,
+    mixins.ListModelMixin,
+    mixins.RetrieveModelMixin,
+    viewsets.GenericViewSet,
+):
     """
     Emprunts — uniquement les emprunts de l'utilisateur connecté.
     Les admins voient tout.
+    Ni modification ni suppression : la restitution passe par /livres/{id}/rendre/,
+    sinon le livre resterait indisponible.
     """
     serializer_class = EmpruntSerializer
     permission_classes = [IsAuthenticated]
@@ -213,14 +217,25 @@ class EmpruntViewSet(viewsets.ModelViewSet):
     ordering_fields = ['date_emprunt', 'date_retour_prevue']
     ordering = ['-date_emprunt']
 
+    queryset = Emprunt.objects.none()  # type utilisé par la documentation OpenAPI
+
     def get_queryset(self):
+        if getattr(self, 'swagger_fake_view', False):
+            return Emprunt.objects.none()
         user = self.request.user
         if user.is_staff:
             return Emprunt.objects.select_related('utilisateur', 'livre').all()
         return Emprunt.objects.filter(utilisateur=user).select_related('livre')
 
     def perform_create(self, serializer):
-        serializer.save(utilisateur=self.request.user)
+        try:
+            serializer.instance = emprunter_livre(
+                self.request.user,
+                serializer.validated_data['livre'],
+                serializer.validated_data['date_retour_prevue'],
+            )
+        except LivreIndisponible:
+            raise ValidationError({'livre': "Ce livre n'est pas disponible."})
 
 
 # ─── PROFIL ──────────────────────────────────────────────────────────────────
@@ -234,17 +249,35 @@ class ProfilView(generics.RetrieveUpdateAPIView):
         profil, _ = ProfilLecteur.objects.get_or_create(utilisateur=self.request.user)
         return profil
 
-    @action(detail=False, methods=['post'], url_path='favoris')
-    def ajouter_favori(self, request):
-        """POST /api/profil/favoris/ — ajouter un livre aux favoris"""
-        profil, _ = ProfilLecteur.objects.get_or_create(utilisateur=request.user)
-        livre_id = request.data.get('livre_id')
-        livre = get_object_or_404(Livre, pk=livre_id)
+
+class FavoriView(APIView):
+    """POST / DELETE /api/profil/favoris/{livre_id}/ — gérer ses livres favoris"""
+    permission_classes = [IsAuthenticated]
+
+    def _profil_et_livre(self, livre_id):
+        profil, _ = ProfilLecteur.objects.get_or_create(utilisateur=self.request.user)
+        return profil, get_object_or_404(Livre, pk=livre_id)
+
+    @extend_schema(request=None, responses={200: OpenApiTypes.OBJECT})
+    def post(self, request, livre_id):
+        profil, livre = self._profil_et_livre(livre_id)
         profil.livres_favoris.add(livre)
         return Response({'message': f'"{livre.titre}" ajouté aux favoris.'})
 
+    @extend_schema(responses={204: None})
+    def delete(self, request, livre_id):
+        profil, livre = self._profil_et_livre(livre_id)
+        profil.livres_favoris.remove(livre)
+        return Response(status=status.HTTP_204_NO_CONTENT)
+
 
 # ─── AUTH ─────────────────────────────────────────────────────────────────────
+
+class ConnexionView(TokenObtainPairView):
+    """POST /api/auth/token/ — limité en débit contre la force brute"""
+    throttle_classes = [ScopedRateThrottle]
+    throttle_scope = 'connexion'
+
 
 class RegisterView(generics.CreateAPIView):
     """POST /api/auth/register/ — inscription d'un nouvel utilisateur"""
