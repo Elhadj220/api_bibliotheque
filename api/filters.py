@@ -12,7 +12,7 @@ class LivreFilter(django_filters.FilterSet):
     titre = django_filters.CharFilter(lookup_expr='icontains')
     auteur_nom = django_filters.CharFilter(field_name='auteur__nom', lookup_expr='icontains')
     disponible = django_filters.BooleanFilter()
-    tag = django_filters.CharFilter(field_name='tags__nom', lookup_expr='icontains')
+    tag = django_filters.CharFilter(field_name='tags__nom', lookup_expr='icontains', distinct=True)
 
     class Meta:
         model = Livre

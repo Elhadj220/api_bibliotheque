@@ -3,8 +3,11 @@ Sérialiseurs de l'API Bibliothèque
 """
 from rest_framework import serializers
 from django.contrib.auth.models import User
+from django.contrib.auth.password_validation import validate_password
+from django.core.exceptions import ValidationError as DjangoValidationError
+from django.db import transaction
+from django.utils import timezone
 from .models import Auteur, Tag, Livre, Emprunt, ProfilLecteur
-import datetime
 
 
 # ─── AUTEUR ──────────────────────────────────────────────────────────────────
@@ -17,7 +20,7 @@ class AuteurSerializer(serializers.ModelSerializer):
         fields = ['id', 'nom', 'biographie', 'nationalite', 'nombre_livres', 'date_creation']
         read_only_fields = ['id', 'date_creation', 'nombre_livres']
 
-    def get_nombre_livres(self, obj):
+    def get_nombre_livres(self, obj) -> int:
         return obj.livres.count()
 
 
@@ -29,7 +32,7 @@ class AuteurListSerializer(serializers.ModelSerializer):
         model = Auteur
         fields = ['id', 'nom', 'nationalite', 'nombre_livres']
 
-    def get_nombre_livres(self, obj):
+    def get_nombre_livres(self, obj) -> int:
         return obj.livres.count()
 
 
@@ -67,28 +70,32 @@ class LivreSerializer(serializers.ModelSerializer):
             'auteur_id', 'auteur_nom', 'tags', 'tag_ids',
             'disponible', 'cree_par_username', 'date_creation'
         ]
-        read_only_fields = ['id', 'date_creation', 'auteur_nom', 'cree_par_username']
+        # « disponible » découle des emprunts : il n'est jamais modifiable directement.
+        read_only_fields = ['id', 'date_creation', 'auteur_nom', 'cree_par_username', 'disponible']
 
-    def get_auteur_nom(self, obj):
+    def get_auteur_nom(self, obj) -> str | None:
         return obj.auteur.nom if obj.auteur else None
 
-    def get_cree_par_username(self, obj):
+    def get_cree_par_username(self, obj) -> str | None:
         return obj.cree_par.username if obj.cree_par else None
 
     def validate_isbn(self, value):
         clean = value.replace('-', '').replace(' ', '')
         if not clean.isdigit() or len(clean) != 13:
             raise serializers.ValidationError("L'ISBN doit contenir exactement 13 chiffres.")
-        return value
-
-    def validate_annee_publication(self, value):
-        if value < 1000 or value > 2025:
-            raise serializers.ValidationError("L'année doit être entre 1000 et 2025.")
-        return value
+        # Forme normalisée : sinon « 978-2-07... » contournerait l'unicité.
+        doublon = Livre.objects.filter(isbn=clean)
+        if self.instance:
+            doublon = doublon.exclude(pk=self.instance.pk)
+        if doublon.exists():
+            raise serializers.ValidationError("Un livre avec cet ISBN existe déjà.")
+        return clean
 
     def validate(self, data):
-        if data.get('categorie') == 'essai':
-            auteur = data.get('auteur')
+        # En PATCH, les champs absents gardent leur valeur actuelle.
+        categorie = data.get('categorie', getattr(self.instance, 'categorie', None))
+        if categorie == 'essai':
+            auteur = data.get('auteur', getattr(self.instance, 'auteur', None))
             if auteur and not auteur.biographie:
                 raise serializers.ValidationError(
                     "Les essais nécessitent une biographie de l'auteur."
@@ -123,21 +130,23 @@ class EmpruntSerializer(serializers.ModelSerializer):
             'date_emprunt', 'date_retour_prevue',
             'rendu', 'date_retour_effective', 'est_en_retard'
         ]
-        read_only_fields = ['id', 'date_emprunt', 'utilisateur', 'est_en_retard']
+        read_only_fields = [
+            'id', 'date_emprunt', 'utilisateur', 'rendu', 'date_retour_effective'
+        ]
 
-    def get_utilisateur_username(self, obj):
+    def get_utilisateur_username(self, obj) -> str:
         return obj.utilisateur.username
 
-    def get_livre_titre(self, obj):
+    def get_livre_titre(self, obj) -> str:
         return obj.livre.titre
 
-    def get_est_en_retard(self, obj):
+    def get_est_en_retard(self, obj) -> bool:
         if obj.rendu:
             return False
-        return obj.date_retour_prevue < datetime.date.today()
+        return obj.date_retour_prevue < timezone.localdate()
 
     def validate_date_retour_prevue(self, value):
-        if value <= datetime.date.today():
+        if value <= timezone.localdate():
             raise serializers.ValidationError("La date de retour doit être dans le futur.")
         return value
 
@@ -165,10 +174,10 @@ class ProfilLecteurSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['id', 'username', 'email']
 
-    def get_username(self, obj):
+    def get_username(self, obj) -> str:
         return obj.utilisateur.username
 
-    def get_email(self, obj):
+    def get_email(self, obj) -> str:
         return obj.utilisateur.email
 
 
@@ -185,8 +194,14 @@ class UserRegistrationSerializer(serializers.ModelSerializer):
     def validate(self, data):
         if data['password'] != data['password_confirm']:
             raise serializers.ValidationError({'password': 'Les mots de passe ne correspondent pas.'})
+        profil = {k: v for k, v in data.items() if k not in ('password', 'password_confirm')}
+        try:
+            validate_password(data['password'], user=User(**profil))
+        except DjangoValidationError as exc:
+            raise serializers.ValidationError({'password': exc.messages})
         return data
 
+    @transaction.atomic
     def create(self, validated_data):
         validated_data.pop('password_confirm')
         user = User.objects.create_user(**validated_data)

@@ -1,11 +1,23 @@
+import os
+
+from django.conf import settings
 from django.core.management.base import BaseCommand
+from django.db import transaction
 from django.contrib.auth.models import User
 from api.models import Auteur, Tag, Livre, Emprunt, ProfilLecteur
+from django.utils import timezone
 import datetime
+
+
+def mot_de_passe_demo(variable, defaut):
+    """Le mot de passe par défaut est public (README) : il n'est admis qu'en développement."""
+    return os.environ.get(variable) or (defaut if settings.DEBUG else None)
+
 
 class Command(BaseCommand):
     help = 'Peuple la base de donnees avec des donnees de demonstration'
 
+    @transaction.atomic
     def handle(self, *args, **kwargs):
         self.stdout.write('Creation des donnees de test...')
 
@@ -14,19 +26,21 @@ class Command(BaseCommand):
             defaults={'email': 'admin@bibliotheque.com', 'is_staff': True, 'is_superuser': True}
         )
         if created:
-            admin.set_password('Admin1234!')
+            mdp = mot_de_passe_demo('DEMO_ADMIN_PASSWORD', 'Admin1234!')
+            admin.set_password(mdp)  # None => mot de passe inutilisable
             admin.save()
-            self.stdout.write('Admin cree (admin / Admin1234!)')
+            self.stdout.write('Compte admin cree' if mdp else
+                              'Compte admin cree SANS mot de passe (definir DEMO_ADMIN_PASSWORD)')
 
         lecteur, created = User.objects.get_or_create(
             username='lecteur',
             defaults={'email': 'lecteur@bibliotheque.com', 'first_name': 'Marie', 'last_name': 'Diop'}
         )
         if created:
-            lecteur.set_password('Lecteur1234!')
+            lecteur.set_password(mot_de_passe_demo('DEMO_LECTEUR_PASSWORD', 'Lecteur1234!'))
             lecteur.save()
             ProfilLecteur.objects.get_or_create(utilisateur=lecteur)
-            self.stdout.write('Lecteur cree (lecteur / Lecteur1234!)')
+            self.stdout.write('Compte lecteur cree')
 
         tags_data = ['Classique', 'Contemporain', 'Philosophie', 'Prix Nobel', 'Bestseller',
                      'Science-Fiction', 'Autobiographie', 'Poetique', 'Politique', 'Afrique']
@@ -74,9 +88,8 @@ class Command(BaseCommand):
         if livre_emprunte:
             Emprunt.objects.get_or_create(
                 utilisateur=lecteur, livre=livre_emprunte, rendu=False,
-                defaults={'date_retour_prevue': datetime.date.today() + datetime.timedelta(days=7)}
+                defaults={'date_retour_prevue': timezone.localdate() + datetime.timedelta(days=7)}
             )
 
         self.stdout.write(self.style.SUCCESS('Base de donnees peuplee avec succes!'))
-        self.stdout.write('Comptes: admin/Admin1234! et lecteur/Lecteur1234!')
         self.stdout.write('Documentation: http://127.0.0.1:8000/api/docs/')
